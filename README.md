@@ -1,6 +1,46 @@
-# S3 Candles Demo
+# market data demo
 
-This project is an experiment to use S3 files for OHLCV (Open, High, Low, Close, Volume) data. The goal is to evaluate if this approach is suitable for backtesting purposes.
+
+This project is the proof of concept of using flat files for stroing terabytes of historical OHLC data and providing an API to fetch OHLC by symbol, candle size and time range.
+
+By flat file I mean a binary file on disc or aws s3 or any other distributed file system with random file access. The OHLC structure has constant size and can be written to a binary file.
+To serve a time range query the only thing that is needed is to calculate the offset of the first candle in the file and after that start fetching candles from that file untill the time range is fulfilled. To be able to calculate the offset of the first candle by time range the first candle timestamp and the last candle timestamp should be know. They are encoded in the file name.
+Also one more prerequisit for correct calculation of offsets is that there is no gaps between candles in the file. In real market data there are usually ~15 % - 20 % of gaps. They are filled with flatcandles. Flat candle is the candle that has all prices equal to the close of the previous candle and whos volume is equal to 0. Having flat candles instead of gaps is also a requirement for trading bots.
+
+Also the goal of this project is to make the storage and the API cost efficient performant and scalable.
+
+The motivation for building such project I saw on one project that were using the postgresql for storing OHLC data. It was deployed on aws rds for postgresql and had size 64 gigs of ram and 16 vcpus. Its database size was about the 3 terabytes and were continuously growing. 
+TODO: provide the cost estimate for it including .
+
+And now compare it with prices for aws s3:
+TODO: provide the prices for storing 3 tb of data and requests calls.
+
+Also with aws s3 you also get high scalability and redundancy and high availability while the solution with postgres was a single server without failorever. For the failother server the price would double.
+
+
+Another motivation for this project is to demonstrate ability to work with cloudl and github actions.
+Azure container apps were selected for this project as it allows me to host this project there almost for free. The azure container aps are configured to scale to 0 when there are 0 requests.
+It spawns a new api instance on first request so the scela up from 0 to 1 can be slow - it can take ~30 seconds, subsequent requests are fast.
+The api container was optimized for such workloads - its container is small ~50 Mb.
+The api is build using the native AOT, at startup it only fetches available file names on azure buckets and ready to serve requests after this. 
+
+There is also a minimalistic react frontend deployed to azure static web apps with the candles graph and time filters. It calls the api hosted on azure container apps to display the graph.
+Here is the link for it:
+https://blue-rock-04acc0103.6.azurestaticapps.net
+
+Keep in mind that this project is a proof of concept so it doesn't has some functionality and available data is smal. 
+
+After I deployed this project to azure the microsoft team released the azure sandbox apps that scales from 0  to 1 in 500 milliseconds - that is thery cool for such project, maybe later I will port it to azure container apps.
+
+The api project is built and deployed to azure in the github actions with the hep of terraform.
+Thanks to AI coding agents such deployment staff is done effortlesly. 
+The boring staff like unitests and some code improvements were done with AI as well.
+I would like to note that the ai agents were not able to provide such adia to have ohlcs in raw binary format - they were convincing to use parquet files for this but this is a bad idea when you want to serve multiple concurrent users who needs one or 2 months of data only. 
+With parquet files the whole batch of records should be read because data is stored in column orieted way. With custom binary format data is stored in raw oriented way and you can jump to the exact byte where needed data lives. 
+So I am glad that AI don't have imagination to try something completly new and unusual while developers  can propose something new and unusual and supper effective.
+
+
+
 
 ## Requirements
 
