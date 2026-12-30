@@ -65,192 +65,175 @@ It was a good reminder that while AI is fantastic at accelerating execution, que
 
 
 
-## Requirements
+## Architecture & Storage Design
 
-1. **Daily Candle Files**
-   - Each day of candles will be stored in a separate file.
-   - Files will be named using the date: `YYYY-MM-DD.bin` (e.g., `2024-01-01.bin`).
-   - The contents of each file will be an array of `Candle` structures, sorted by timestamp in ascending order.
-   - For a 1-minute interval, a full day will contain 1440 candles.
-   - If no candles are present for a given time range within a day, those intervals will be omitted (files may have fewer than 1440 candles).
-   - Only non-zero volume candles will be stored. If a minute has no trades, it will not have a candle in the file.
+### Flat, Versioned Binary Files (No Daily Partitioning)
 
-2. **Candle Size Support**
-   - The system must support different candle sizes (e.g., 1 minute, 5 minutes, 1 hour).
-   - Files will be stored in folders named after the candle size in minutes (e.g., `1/`, `5/`, `60/`).
-   - The full path for a file will be: `{CandleSizeMinutes}/{Symbol}/{YYYY-MM-DD}.bin`.
+Instead of splitting data into one file per day or nested date folders, historical data is stored as **flat binary files** grouped logically by symbol and candle size (files up to ~50 MB). All files live under a single prefix/directory (for example, `candles/` in S3 or Azure Blob Storage) using this naming convention:
 
-3. **Symbol Support**
-   - The system must support multiple symbols (e.g., `BTCUSD`, `ETHUSD`).
-   - Files will be partitioned by symbol in the folder path: `{CandleSizeMinutes}/{Symbol}/{YYYY-MM-DD}.bin`.
+```text
+{encodedSymbol}_{intervalMinutes}_{start}_{end}_v{version}.bin
+```
 
-4. **Binary Storage Format**
-   - Files will be stored in a compact binary format.
-   - Each candle will be serialized using a custom binary writer/reader for maximum performance and minimal storage footprint.
+- **`encodedSymbol`**: URL-encoded symbol so pairs with slashes are filename-safe (e.g., `BTC/USD` → `BTC%2FUSD`). Incoming API queries also accept normalized symbols without slashes (e.g., `BTCUSD` → `BTC/USD`).
+- **`intervalMinutes`**: Candle size in minutes (e.g., `1`, `5`, `15`, `60`, `1440`).
+- **`start` / `end`**: Inclusive first and last candle timestamps formatted as `yyyyMMdd'T'HHmmss` (UTC).
+- **`version`**: Monotonic version integer starting at `v1`.
 
-5. **Storage Backends**
-   - **Local File System**: For local development and testing.
-   - **AWS S3 / S3-Compatible (MinIO)**: For production and cloud-native deployments.
-   - **Google Cloud Storage (GCS)**: Supported as an alternative object store backend.
-   - **Azure Blob Storage**: Production storage backend with Managed Identity RBAC.
+**Example:** `XBTUSD_1_20250101T000000_20251231T235900_v1.bin`
 
-6. **Candles Repository Interface**
-   - Implement an `ICandlesRepository` interface providing methods to:
-     - Store a batch of candles.
-     - Retrieve candles for a given symbol, candle size, and date range.
-     - List available symbols and date ranges.
+### Versioning, Overlapping Files & Multi-File Reads
 
-7. **API Layer**
-   - Implement a minimal HTTP API around the `ICandlesRepository` interface.
+- **Multiple files per `(symbol, interval)`:** Data for a given symbol and candle size can span multiple `.bin` files.
+- **Version precedence:** When new candles overlap the time range of existing files for the same `(symbol, interval)`, `StoreCandlesAsync` writes a new immutable file with `version = max(overlapping versions) + 1`. When reading, higher-version files take priority over older ones.
+- **Multi-file range queries:** `FetchCandlesAsync` filters the in-memory index to every file overlapping `[from, to]`, orders them by `Start` ascending and `Version` descending, seeks directly to the calculated byte offset in each file, and streams the candles as a single continuous response.
+- **Gap filling with flat candles:** During writes, any missing interval between non-consecutive candles is automatically filled with flat candles (`Open = High = Low = Close = previous Close`, `Volume = 0`, `TradeCount = 0`). This guarantees zero gaps inside a file so offset math stays exact.
+- **Atomic index refresh:** `MarketDataDemo.Api` builds an in-memory file index on startup by listing `.bin` filenames (without opening file contents) and refreshes it every minute via `FileIndexPollingService`, swapping the index atomically.
 
-8. **Background Merging**
-   - Implement a background process to merge small candle files into larger files.
+### The 52-Byte Binary Format
 
-9. **CSV Data Loading**
-   - On startup, the API should read candles from CSV files in the `csv/` folder and load them into the `ICandlesRepository`.
-   - CSV file names follow the pattern: `{Symbol}-{CandleSizeMinutes}.csv`.
-   - If data is already present in the binary files, those candles should be skipped.
-   - All actions must be properly logged.
+Each candle record in a `.bin` file is a fixed **52 bytes** (`Candle.CandleByteSize`):
+
+```text
+[Timestamp: 8B (long ticks, UTC)] [Open: 8B] [High: 8B] [Low: 8B] [Close: 8B] [Volume: 8B] [TradeCount: 4B] = 52 bytes
+```
+
+Storage footprint per symbol at 1-minute resolution (1,440 candles/day):
+
+- **1 Day** (1,440 entries) ≈ **73.1 KB** (`74,880 B`)
+- **1 Month** (30 days, 43,200 entries) ≈ **2.14 MB** (`2,246,400 B`)
+- **1 Year** (365 days, 525,600 entries) ≈ **26.07 MB** (`27,331,200 B`)
+
+Because every record is fixed-width, jumping to any timestamp inside a file is a single calculation:
+
+```text
+offsetBytes = ((targetTimestamp - fileStart) / intervalMinutes) * 52
+```
+
+### Storage Backends
+
+The core `ICandlesRepository` abstraction has four implementations in `MarketDataDemo.Candles`:
+
+- **Local File System** (`FileSystemCandlesRepository`) — direct file seeking for local development and tests.
+- **AWS S3 / S3-Compatible (MinIO)** (`S3CandlesRepository`) — streaming multipart uploads and HTTP `Range` reads.
+- **Google Cloud Storage** (`GcsCandlesRepository`) — streaming uploads/downloads via `System.IO.Pipelines` and range reads.
+- **Azure Blob Storage** (`AzureBlobCandlesRepository`) — streaming block uploads/downloads via `System.IO.Pipelines`, supporting Managed Identity RBAC or connection strings.
+
+`MarketDataDemo.Api` selects between `azure` and `s3` via the `StorageType` configuration setting.
 
 ## Project Structure
 
 | Project | Description |
-|---------|-------------|
-| **MarketDataDemo.Candles** | Core library — `ICandlesRepository`, binary serialization, filesystem, GCS & Azure Blob implementations |
-| **MarketDataDemo.Api** | ASP.NET Minimal API — HTTP endpoints for candle storage/retrieval with CORS support |
-| **MarketDataDemo.UI** | React / TypeScript / Vite frontend Single Page Application (deployed to Azure Static Web Apps) |
-| **MarketDataDemo.KrakenLatestCollector** | Scheduled batch job — collects latest OHLCV data from Kraken API and stores to blob/S3 storage |
-| **MarketDataDemo.KrakenHistoricalImporter** | One-shot batch job — imports full historical OHLCV data from Kraken's Google Drive archive |
-| **MarketDataDemo.CsvLoader** | Scheduled batch job — fills gaps in candle data by streaming CSV files (AOT-compiled minimal API) |
-| **MarketDataDemo.Tests** | xUnit tests — unit, repository, and integration tests (uses MinIO via Testcontainers) |
-| **MarketDataDemo.StressTests** | k6 stress tests — ramp-up load tests targeting the candles fetch endpoint |
+| --- | --- |
+| **MarketDataDemo.Candles** | Core library — `Candle` 52-byte serialization, `ICandlesRepository`, `CandlesRepositoryBase`, and FileSystem, S3, GCS, and Azure Blob implementations |
+| **MarketDataDemo.Api** | .NET 10 Native AOT Minimal API — streams OHLCV queries directly from object storage with CORS, JSON console logging, and background index polling |
+| **MarketDataDemo.UI** | React 19 / TypeScript / Vite / Mantine frontend using `lightweight-charts` (deployed to Azure Static Web Apps) |
+| **MarketDataDemo.KrakenLatestCollector** | One-shot batch job — fetches the latest OHLCV data from Kraken's REST API and appends it to storage |
+| **MarketDataDemo.KrakenHistoricalImporter** | One-shot batch job — downloads quarterly Kraken OHLCVT archives from Google Drive, renames CSVs with start/end timestamps, and uploads them to `csv/` in S3 |
+| **MarketDataDemo.CsvLoader** | Native AOT scheduled batch job — detects gaps in stored binary files and streams matching CSVs from `csv/` in S3 via `Sylvan.Data.Csv` |
+| **MarketDataDemo.Tests** | xUnit unit and integration tests (uses MinIO via Testcontainers) |
+| **MarketDataDemo.StressTests** | k6 ramp-up load tests targeting the candles fetch endpoint |
 
-## Terraform Deployment to Azure (Production)
+## API Endpoints
 
-For production deployments to Azure, use the Terraform scripts in the `terraform/` directory. These scripts provision:
-- **Azure Container App**: Hosts `MarketDataDemo.Api` (.NET 10 Native AOT) with ingress and CORS configuration.
-- **Azure Static Web App**: Hosts `MarketDataDemo.UI` frontend SPA in the same resource group and location.
-- **Azure Blob Storage**: Storage account (`candlesdata<suffix>`) and container (`candles-data`) with managed identity RBAC.
+Endpoints exposed by `MarketDataDemo.Api`:
 
-## How to Use Terraform
+| Method | Path | Description |
+| --- | --- | --- |
+| `GET` | `/candles/{symbol}/{intervalMinutes}?from=...&to=...` | Streams a JSON array of candles (compact property names: `t`, `o`, `h`, `l`, `c`, `v`, `n`) across all overlapping files |
+| `GET` | `/candles/{symbol}/{intervalMinutes}/files` | Lists indexed binary files for a symbol and interval |
+| `GET` | `/candles/symbols` | Lists all available symbols with their sorted candle intervals |
+| `GET` | `/candles/files` | Lists all indexed binary files with size and candle count |
 
-1. **Set Required Variables**
-   - Create a `terraform.tfvars` file in the `terraform/` directory with your configuration:
-   ```terraform
-   location            = "westeurope"
-   resource_group_name = "market-data-demo-app-rg"
-   image_tag           = "latest"
-   ```
-
-2. **Terraform Commands**
-   ```bash
-   cd terraform
-   terraform init
-   terraform plan -out=deployment.plan
-   terraform apply deployment.plan
-   ```
-
-## Key Terraform Variables
-
-The following variables are defined in `terraform/variables.tf` and can be customized:
-
-- **location** (string): Azure region where all resources (Resource Group, Container App, Static Web App, Storage) will be deployed (default: `"westeurope"`)
-- **resource_group_name** (string): Name of Azure resource group for all resources (default: `"market-data-demo-app-rg"`)
-- **image_tag** (string): Docker image tag to deploy (default: `"latest"`)
-- **env_suffix** (string): Suffix to make resource names unique when testing (default: `""`)
-- **base_name** (string): Base name for container app, static web app, and environment (default: `"market-data-demo-api"`)
-- **static_web_app_sku_tier** (string): SWA SKU tier (default: `"Free"`)
-- **static_web_app_sku_size** (string): SWA SKU size (default: `"Free"`)
-- **additional_cors_origins** (list): Extra CORS origins permitted on the Container App API (default: `["http://localhost:5173", "http://localhost:3000"]`)
-
-All variables can be overridden using `-var`:
-```bash
-terraform apply -var="base_name=custom-app-name"
-```
-
-## Running Tests
-
-### Unit & Integration Tests (dotnet test)
-```bash
-# Run all tests (unit, repository, MinIO integration tests)
-dotnet test
-```
-
-### k6 Stress & Load Testing
-```bash
-# Prerequisites: k6 installed (e.g. `brew install k6` or `sudo apt install k6`)
-# Ensure the API is running at http://localhost:5044 (or customize URL via API_BASE_URL env var)
-
-# Standard stress test (10 -> 50 -> 100 -> 200 -> 300 VUs over ~2.5 minutes)
-k6 run candles-stress.js
-
-# Target a different host (e.g., Azure Container App or custom port)
-API_BASE_URL=https://my-app.azurecontainerapps.io/candles k6 run candles-stress.js
-
-# Run with web dashboard (k6 v0.49+)
-k6 run --out web-dashboard candles-stress.js
-```
+In `DEBUG` builds, write/delete helper endpoints are also mapped for local development and testing: `POST /candles/{symbol}/{intervalMinutes}/bulk`, `DELETE /candles/{symbol}/{intervalMinutes}/files`, and `DELETE /candles/file`.
 
 ## Running Locally
 
 ```bash
-# Start MinIO only
+# Start MinIO (via minio-dockercompose.yaml)
 bash startMinio.sh
 
-# Run API (uses appsettings.Development.json -> localhost:7000)
+# Run API (appsettings.Development.json uses StorageType=s3 at http://localhost:9000)
 dotnet run --project MarketDataDemo.Api
 
-# API Reference (Scalar/Swagger)
-open http://localhost:5044/scalar
+# OpenAPI / Scalar UI (Development environment)
+open http://localhost:5044/scalar/v1
 
 # Run frontend UI
 cd MarketDataDemo.UI
 npm install
 npm run dev
 
-# Run collector
-dotnet run --project MarketDataDemo.KrakenLatestCollector
-
-# Run CSV loader (fill data gaps from CSV)
+# Optional data ingestion jobs
+dotnet run --project MarketDataDemo.KrakenHistoricalImporter
 dotnet run --project MarketDataDemo.CsvLoader
+dotnet run --project MarketDataDemo.KrakenLatestCollector
 ```
 
-## Design Decisions
+## Running Tests
 
-- **Folder Structure**: `{CandleSizeMinutes}/{Symbol}/{YYYY-MM-DD}.bin` allows efficient querying of date ranges without reading unnecessary files.
-- **Binary Format**: Raw binary serialization avoids the overhead of JSON/Protobuf while keeping candle records small (36 bytes each: `long Timestamp`, `double Open, High, Low, Close, Volume`, `int Count`).
-- **GCS & Azure Storage**: Alongside S3 and filesystem repositories, GCS and Azure Blob Storage implementations are provided so the same core library can run on AWS, GCP, or Azure without code modifications.
-- **Native AOT**: `MarketDataDemo.Api` and `MarketDataDemo.CsvLoader` are compiled with Native AOT for minimal image sizes (~20MB) and instant cold-start times.
-- **Daily Partitioning**: Queries spanning multiple days simply fetch the relevant daily files concurrently.
-- **Dynamic File Discovery**: Endpoint `GET /candles/files` inspects all daily partitions to return the exact list of available symbols and candle sizes dynamically.
+### Unit & Integration Tests (`dotnet test`)
 
-### What is Not Checked
+```bash
+dotnet test
+```
 
-1. **Data Completeness**:
-   - The system does not verify that all expected candles are present in a file. Missing intervals (e.g., zero volume) are intentionally allowed.
+### k6 Stress & Load Testing
 
-2. **Strict Time Ordering on Ingestion**:
-   - Ingested candle arrays are expected to be ordered by timestamp, but deduplication and sorting are handled during repository write operations.
+With the API running locally at `http://localhost:5044`:
 
-3. **Multi-Writer Concurrency**:
-   - Assumes one writer per symbol/interval/day at a time. Simultaneous writes to the same daily file should be coordinated by the caller or batch merge process.
+```bash
+# Default ramp-up: 10% -> 40% -> MAX_VUS (50) -> 0 over ~4 minutes
+k6 run MarketDataDemo.StressTests/candles-stress.js
+
+# Customize target, symbol, range, and max virtual users
+k6 run \
+  --env BASE_URL=https://my-app.azurecontainerapps.io \
+  --env SYMBOL=XBTUSD \
+  --env INTERVAL=1 \
+  --env FROM=2024-01-01T00:00:00Z \
+  --env TO=2024-12-31T23:59:59Z \
+  --env MAX_VUS=100 \
+  MarketDataDemo.StressTests/candles-stress.js
+```
+
+## Terraform Deployment to Azure
+
+The `terraform/` directory provisions the full Azure stack (see also [terraform/README.md](terraform/README.md)):
+
+- **Azure Container App**: Hosts `MarketDataDemo.Api` (.NET 10 Native AOT, `runtime-deps:10.0-noble-chiseled`, ~50 MB image) with external ingress, CORS, and `SystemAssigned` Managed Identity.
+- **Azure Static Web App**: Hosts the `MarketDataDemo.UI` SPA in the same resource group and region (default `Free` SKU).
+- **Azure Blob Storage**: Storage account (`candlesdata<suffix>`) and private container (`candles-data`) with `Storage Blob Data Contributor` RBAC assigned to the Container App identity.
+
+Deployments run automatically on push to `main` via `.github/workflows/deploy.yaml` using Azure OIDC authentication. For manual runs:
+
+```bash
+cd terraform
+terraform init
+terraform plan -out=deployment.plan
+terraform apply deployment.plan
+```
+
+### Key Terraform Variables (`terraform/variables.tf`)
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `location` | `"westeurope"` | Azure region for all resources |
+| `resource_group_name` | `"market-data-demo-app-rg"` | Azure resource group name |
+| `image_tag` | `"latest"` | Docker image tag (`vlahdenis/marketdatademo.api:<tag>`) |
+| `env_suffix` | `""` | Optional suffix for resource names |
+| `base_name` | `"market-data-demo-api"` | Base name for Container App, Static Web App, and environment |
+| `static_web_app_sku_tier` / `_size` | `"Free"` | Azure Static Web App SKU tier and size |
+| `additional_cors_origins` | `["http://localhost:5173", "http://localhost:3000"]` | Extra allowed CORS origins alongside the Static Web App origin |
+
+## Current Limitations & Planned Work
+
+- **File compaction (planned, not implemented):** Over time, incremental writes produce multiple smaller `.bin` files for the same `(symbol, interval)`. Merging them into larger consolidated files (up to ~50 MB) is planned but not implemented yet.
+- **Chronological input assumption:** `StoreCandlesAsync` expects input candles in ascending chronological order; it fills gaps with flat candles but does not sort or deduplicate out-of-order streams.
+- **Single writer per `(symbol, interval)`:** Concurrent writes for the same symbol and interval can race when assigning the next version number and should be serialized by the caller.
+- **Storage provider wiring in the API:** `GcsCandlesRepository` and `FileSystemCandlesRepository` are implemented in `MarketDataDemo.Candles`, while `MarketDataDemo.Api` currently selects between `azure` and `s3`.
+- **Eventual index visibility:** Files added externally appear in the API after the 1-minute `FileIndexPollingService` refresh cycle.
 
 ---
 
-### Understanding the 36-Byte Binary Format
-
-Each candle record in the daily `.bin` file is 36 bytes:
-
-```
-[Timestamp: 8B] [Open: 8B] [High: 8B] [Low: 8B] [Close: 8B] [Volume: 8B] [Count: 4B] = 36 bytes
-```
-
-This means:
-- **1 Day of 1-minute candles** (1440 entries) $\approx 51.84 \text{ KB}$
-- **1 Month** $\approx 1.55 \text{ MB}$
-- **1 Year** $\approx 18.9 \text{ MB}$
-
----
-
-*Last updated: April 15, 2026*
 *Author: denisvlah*
