@@ -1,43 +1,66 @@
 # market data demo
 
+## Introduction
 
-This project is the proof of concept of using flat files for stroing terabytes of historical OHLC data and providing an API to fetch OHLC by symbol, candle size and time range.
+This project is a proof of concept exploring a simple idea: **storing terabytes of historical OHLC (candlestick) market data in plain flat binary files**—whether on local disk, AWS S3, Azure Blob Storage, or any object store that supports random byte-range reads—and serving it through a fast, lightweight HTTP API queried by symbol, candle size, and time range.
 
-By flat file I mean a binary file on disc or aws s3 or any other distributed file system with random file access. The OHLC structure has constant size and can be written to a binary file.
-To serve a time range query the only thing that is needed is to calculate the offset of the first candle in the file and after that start fetching candles from that file untill the time range is fulfilled. To be able to calculate the offset of the first candle by time range the first candle timestamp and the last candle timestamp should be know. They are encoded in the file name.
-Also one more prerequisit for correct calculation of offsets is that there is no gaps between candles in the file. In real market data there are usually ~15 % - 20 % of gaps. They are filled with flatcandles. Flat candle is the candle that has all prices equal to the close of the previous candle and whos volume is equal to 0. Having flat candles instead of gaps is also a requirement for trading bots.
+It's also a hands-on showcase of how I approach architecture trade-offs, performance optimization, cloud infrastructure, and CI/CD.
 
-Also the goal of this project is to make the storage and the API cost efficient performant and scalable.
+### How It Works
 
-The motivation for building such project I saw on one project that were using the postgresql for storing OHLC data. It was deployed on aws rds for postgresql and had size 64 gigs of ram and 16 vcpus. Its database size was about the 3 terabytes and were continuously growing. 
-TODO: provide the cost estimate for it including .
+Every `Candle` record has a fixed binary layout (52 bytes: timestamp, open, high, low, close, volume, and trade count), written sequentially into a binary file.
 
-And now compare it with prices for aws s3:
-TODO: provide the prices for storing 3 tb of data and requests calls.
+To serve a time-range query, there's no database query planner, no B-tree index traversal, and no scanning through unneeded rows. All I have to do is:
 
-Also with aws s3 you also get high scalability and redundancy and high availability while the solution with postgres was a single server without failorever. For the failother server the price would double.
+1. Calculate the exact byte offset of the first requested candle:
+   `offset = ((from - fileStart) / interval) * candleSizeBytes`
+2. Jump straight to that byte offset (via seek on disk or an HTTP Range request on object storage) and stream candles until the end of the requested range.
 
+Two simple constraints make that O(1) offset math possible:
 
-Another motivation for this project is to demonstrate ability to work with cloudl and github actions.
-Azure container apps were selected for this project as it allows me to host this project there almost for free. The azure container aps are configured to scale to 0 when there are 0 requests.
-It spawns a new api instance on first request so the scela up from 0 to 1 can be slow - it can take ~30 seconds, subsequent requests are fast.
-The api container was optimized for such workloads - its container is small ~50 Mb.
-The api is build using the native AOT, at startup it only fetches available file names on azure buckets and ready to serve requests after this. 
+- **Known boundaries without opening the file:** Each file's start and end timestamps (along with symbol, interval, and version) are encoded directly in its filename. At startup, the API only lists the available file names in storage to build an in-memory index—and refreshes it periodically in the background.
+- **No time gaps:** Real market data usually has ~15–20% missing intervals (minutes or periods with zero trades). Those gaps are filled with *flat candles* whose open, high, low, and close all equal the previous candle's close, with volume and trade count set to `0`. Eliminating gaps keeps byte offsets exact *and* satisfies a common requirement for trading bots and charting engines.
 
-There is also a minimalistic react frontend deployed to azure static web apps with the candles graph and time filters. It calls the api hosted on azure container apps to display the graph.
-Here is the link for it:
-https://blue-rock-04acc0103.6.azurestaticapps.net
+### Why I Built This: The Cost Problem
 
-Keep in mind that this project is a proof of concept so it doesn't has some functionality and available data is smal. 
+The motivation came from a real project I worked on that stored historical OHLC data in PostgreSQL on AWS RDS: **16 vCPUs, 64 GB RAM, and ~3 TB of storage** (and still growing).
 
-After I deployed this project to azure the microsoft team released the azure sandbox apps that scales from 0  to 1 in 500 milliseconds - that is thery cool for such project, maybe later I will port it to azure container apps.
+That kind of setup gets expensive fast. Here's a rough monthly On-Demand comparison in AWS `us-east-1` (730 hours/month):
 
-The api project is built and deployed to azure in the github actions with the hep of terraform.
-Thanks to AI coding agents such deployment staff is done effortlesly. 
-The boring staff like unitests and some code improvements were done with AI as well.
-I would like to note that the ai agents were not able to provide such adia to have ohlcs in raw binary format - they were convincing to use parquet files for this but this is a bad idea when you want to serve multiple concurrent users who needs one or 2 months of data only. 
-With parquet files the whole batch of records should be read because data is stored in column orieted way. With custom binary format data is stored in raw oriented way and you can jump to the exact byte where needed data lives. 
-So I am glad that AI don't have imagination to try something completly new and unusual while developers  can propose something new and unusual and supper effective.
+| Component | AWS RDS PostgreSQL (`db.m6i.4xlarge`, 16 vCPU / 64 GB RAM) | AWS S3 Standard |
+| --- | --- | --- |
+| **Compute** | ~$1,040/mo (`$1.424/hr × 730`) | $0 (storage only; API runs on tiny scale-to-zero compute) |
+| **Storage (3 TB)** | ~$345/mo (`3,000 GB × $0.115/GB` for `gp3`) | ~$69/mo (`3,000 GB × $0.023/GB`) |
+| **Requests** | Included in instance IOPS baseline | ~$4.00/mo for 10M GET requests (`$0.0004 / 1,000`) + ~$0.50/mo for 100K PUT/LIST requests (`$0.005 / 1,000`) |
+| **Single-AZ Total** | **~$1,385/mo (~$16,620/yr)** | **~$73.50/mo (~$880/yr)** |
+| **With Multi-AZ Failover** | **~$2,770/mo (~$33,240/yr)** | Included out of the box |
+
+> *Notes: RDS pricing excludes extra backup storage beyond 100% of DB size (~$0.095/GB-mo), though 1–3 year Savings Plans or Reserved Instances can discount compute by roughly 30–50%. S3 pricing excludes public internet egress ($0.09/GB after the first 100 GB/mo) and the lightweight API compute—both of which depend on traffic, and egress applies regardless of whether data comes from RDS or S3.*
+
+For **~19× less than a single-node RDS instance** (and **~38× less than Multi-AZ**), object storage also gives you built-in redundancy, durability, high availability, and effortless horizontal scalability. That original PostgreSQL database didn't even have a failover replica—adding one would have doubled the bill overnight.
+
+### Cloud, Native AOT & CI/CD
+
+Another goal of this project was to demonstrate end-to-end cloud engineering and automation:
+
+- **Hosting on Azure Container Apps:** I chose Azure Container Apps because it lets me run this demo almost for free. It's configured to scale down to `0` replicas when idle and spin back up on the first incoming request.
+- **Built for Fast Cold Starts:** A cold start from 0 → 1 currently takes ~30 seconds (after which requests are fast). To minimize overhead, the API is compiled with **.NET Native AOT** into a small container image (~50 MB) and only fetches object filenames on startup before serving traffic.
+- **Frontend UI:** There's a minimalistic React SPA hosted on Azure Static Web Apps with a candlestick chart and time-range filters that queries the API directly. You can try it here: [https://blue-rock-04acc0103.6.azurestaticapps.net](https://blue-rock-04acc0103.6.azurestaticapps.net)
+- **Automated Deployment:** Everything—the Container App, Static Web App, Blob Storage, and Managed Identity RBAC—is provisioned with **Terraform** and deployed via **GitHub Actions** using OIDC authentication.
+
+Since this is a proof of concept, some production features are intentionally omitted and the hosted dataset is small.
+
+Interestingly, after I deployed this project, Microsoft released **Azure Container Apps Sandboxes**, which can scale from 0 to 1 in around ~500 ms. That sounds like a great fit for this exact kind of workload, so I may port the API over to it later.
+
+### A Quick Note on AI Coding Agents
+
+I leaned heavily on AI coding agents for the Terraform configuration, GitHub Actions workflows, unit tests, and routine code improvements—and for that kind of work, they saved a ton of time.
+
+That said, AI agents never suggested the core idea of storing OHLC data in a custom, fixed-size binary format. In fact, they kept nudging me toward **Parquet**.
+
+For batch analytics over full columns, Parquet is great. For an API serving many concurrent users who each want just one or two months of OHLC rows, it's the wrong fit: Parquet is columnar and compressed in row groups, so serving a narrow time slice forces you to fetch and decode much larger chunks than you need. With a custom row-oriented binary format, you compute one offset and read the exact bytes that match the query.
+
+It was a good reminder that while AI is fantastic at accelerating execution, questioning default recommendations and picking an unconventional, domain-specific design is still where human engineering shines.
 
 
 
